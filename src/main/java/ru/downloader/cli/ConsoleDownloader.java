@@ -136,6 +136,7 @@ public final class ConsoleDownloader {
 
         System.out.println("Команды во время загрузки: cancel <номер>, help");
         long lastUpdate = 0;
+        int progressFrame = 0;
         while (completed.get() < tasks.size()) {
             try {
                 String command = commands.poll(200, TimeUnit.MILLISECONDS);
@@ -149,11 +150,11 @@ public final class ConsoleDownloader {
 
             long now = System.currentTimeMillis();
             if (now - lastUpdate >= 1000) {
-                printProgress(tasks);
+                printProgress(tasks, progressFrame++);
                 lastUpdate = now;
             }
         }
-        printProgress(tasks);
+        printProgress(tasks, progressFrame);
     }
 
     private void handleCommand(String command, List<TaskState> tasks) {
@@ -191,23 +192,38 @@ public final class ConsoleDownloader {
         }
     }
 
-    private void printProgress(List<TaskState> tasks) {
+    private void printProgress(List<TaskState> tasks, int frame) {
         System.out.println();
         for (TaskState task : tasks) {
-            String progress;
-            if (task.totalBytes > 0) {
-                progress = String.format(Locale.ROOT, "%.1f%% (%s / %s)",
-                        task.downloadedBytes * 100.0 / task.totalBytes,
-                        formatSize(task.downloadedBytes),
-                        formatSize(task.totalBytes));
-            } else {
-                progress = formatSize(task.downloadedBytes);
-            }
+            String progress = progressText(task.downloadedBytes, task.totalBytes, task.status, frame);
             System.out.printf("[%d] %-20s %s  %s%n", task.number, task.status.getLabel(), progress, task.address);
         }
     }
 
-    private String formatSize(long bytes) {
+    static String progressText(long downloadedBytes, long totalBytes, DownloadStatus status, int frame) {
+        String downloaded = formatSize(downloadedBytes);
+        if (totalBytes >= 0) {
+            double percentage = totalBytes == 0
+                    ? (status == DownloadStatus.COMPLETED ? 100.0 : 0.0)
+                    : Math.min(100.0, downloadedBytes * 100.0 / totalBytes);
+            return String.format(Locale.ROOT, "%.1f%% (%s / %s)",
+                    percentage, downloaded, formatSize(totalBytes));
+        }
+        if (status == DownloadStatus.COMPLETED) {
+            return "100% (готово; размер неизвестен, скачано " + downloaded + ")";
+        }
+        if (status == DownloadStatus.QUEUED) {
+            return "Ожидает запуска";
+        }
+        if (status == DownloadStatus.FAILED || status == DownloadStatus.CANCELLED) {
+            return "Скачано " + downloaded + " (размер неизвестен)";
+        }
+        char[] spinner = {'|', '/', '-', '\\'};
+        return String.format(Locale.ROOT, "%c Скачано %s (размер неизвестен)",
+                spinner[Math.floorMod(frame, spinner.length)], downloaded);
+    }
+
+    private static String formatSize(long bytes) {
         if (bytes < 1024) {
             return bytes + " Б";
         }

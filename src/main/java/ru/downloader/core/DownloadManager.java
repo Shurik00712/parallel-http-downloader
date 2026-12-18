@@ -35,6 +35,9 @@ public final class DownloadManager implements AutoCloseable {
         Objects.requireNonNull(address, "address");
         Objects.requireNonNull(destination, "destination");
         Objects.requireNonNull(listener, "listener");
+        if (destination.getFileName() == null || destination.getFileName().toString().isEmpty()) {
+            throw new IllegalArgumentException("Путь назначения должен содержать имя файла");
+        }
         DownloadJob job = new DownloadJob(address, destination, maxRetries, listener);
         job.setFuture(executor.submit(job));
         return job;
@@ -148,6 +151,9 @@ public final class DownloadManager implements AutoCloseable {
             HttpURLConnection activeConnection = (HttpURLConnection) url.openConnection();
             connection = activeConnection;
             try {
+                if (isCancelled()) {
+                    throw new IOException("Загрузка отменена");
+                }
                 activeConnection.setConnectTimeout(10000);
                 activeConnection.setReadTimeout(15000);
                 activeConnection.setInstanceFollowRedirects(true);
@@ -171,6 +177,10 @@ public final class DownloadManager implements AutoCloseable {
                         writeOutput(output, buffer, count, temporaryFile);
                         downloadedBytes += count;
                         listener.onProgress(downloadedBytes, totalBytes);
+                    }
+                    if (totalBytes >= 0 && downloadedBytes != totalBytes) {
+                        throw new IOException("Неполный HTTP-ответ: получено " + downloadedBytes
+                                + " из " + totalBytes + " байт");
                     }
                 }
             } finally {
