@@ -20,13 +20,11 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CountDownLatch;
 
 public final class ConsoleDownloader {
-    private static final long PROGRESS_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
-    private static final String COMMAND_HELP = "Команды во время загрузки: status, cancel <номер>, help";
+    private static final String COMMAND_HELP =
+            "Команды: status - прогресс, cancel <номер> - отмена, wait - ждать завершения, help - помощь";
     private final BufferedReader input;
     private final PrintStream out;
 
@@ -95,7 +93,7 @@ public final class ConsoleDownloader {
             throws IOException {
         List<TaskState> tasks = new ArrayList<>();
         DownloadResult[] results = new DownloadResult[addresses.size()];
-        AtomicInteger completed = new AtomicInteger();
+        CountDownLatch completed = new CountDownLatch(addresses.size());
 
         for (int i = 0; i < addresses.size(); i++) {
             tasks.add(new TaskState(i + 1, addresses.get(i)));
@@ -121,7 +119,7 @@ public final class ConsoleDownloader {
                     public void onComplete(DownloadResult result) {
                         task.finish(result);
                         results[task.number - 1] = result;
-                        completed.incrementAndGet();
+                        completed.countDown();
                     }
                 });
             }
@@ -133,74 +131,53 @@ public final class ConsoleDownloader {
         writeReport(outputDirectory, results);
     }
 
-    void monitorDownloads(List<TaskState> tasks, AtomicInteger completed) throws IOException {
-        LinkedBlockingQueue<String> commands = new LinkedBlockingQueue<>();
-        Thread commandReader = new Thread(() -> {
-            try {
-                String command;
-                while (!Thread.currentThread().isInterrupted() && (command = input.readLine()) != null) {
-                    commands.put(command);
+    void monitorDownloads(List<TaskState> tasks, CountDownLatch completed) throws IOException {
+        while (completed.getCount() > 0) {
+            out.print("> ");
+            out.flush();
+            String command = input.readLine();
+            if (command == null || "wait".equalsIgnoreCase(command.trim())) {
+                if (completed.getCount() > 0) {
+                    out.println("Ожидаю завершения загрузок...");
+                    awaitDownloads(completed);
                 }
-            } catch (IOException exception) {
-                if (!Thread.currentThread().isInterrupted()) {
-                    out.println("Не удалось прочитать команду: " + exception.getMessage());
-                }
-            } catch (InterruptedException exception) {
-                Thread.currentThread().interrupt();
+                break;
             }
-        }, "console-command-reader");
-        commandReader.setDaemon(true);
-        commandReader.start();
-
-        long lastUpdate = System.nanoTime();
-        int progressFrame = 0;
-        try {
-            while (completed.get() < tasks.size()) {
-                String command = commands.poll(200, TimeUnit.MILLISECONDS);
-                if (command != null) {
-                    if (handleCommand(command, tasks, progressFrame)) {
-                        progressFrame++;
-                        lastUpdate = System.nanoTime();
-                    }
-                }
-                if (completed.get() < tasks.size()
-                        && System.nanoTime() - lastUpdate >= PROGRESS_INTERVAL_NANOS) {
-                    printProgress(tasks, progressFrame++, "Прогресс");
-                    lastUpdate = System.nanoTime();
-                }
-            }
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-            throw new IOException("Ожидание команд прервано", exception);
-        } finally {
-            // Console input may remain blocked until Enter; the daemon cannot keep the JVM alive.
-            commandReader.interrupt();
+            handleCommand(command, tasks);
         }
-        printProgress(tasks, progressFrame, "Итоговый статус");
+        printProgress(tasks, "Итоговый статус");
     }
 
-    // True means a fresh progress snapshot was printed on demand.
-    boolean handleCommand(String command, List<TaskState> tasks, int frame) {
+    private void awaitDownloads(CountDownLatch completed) throws IOException {
+        try {
+            completed.await();
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Ожидание загрузок прервано", exception);
+        }
+    }
+
+    void handleCommand(String command, List<TaskState> tasks) {
         String value = command.trim();
         if (value.isEmpty()) {
-            return false;
+            return;
         }
         String[] parts = value.split("\\s+");
         String action = parts[0].toLowerCase(Locale.ROOT);
         if ("help".equals(action) && parts.length == 1) {
             out.println(COMMAND_HELP);
         } else if ("status".equals(action) && parts.length == 1) {
-            printProgress(tasks, frame, "Текущий статус");
-            return true;
+            printProgress(tasks, "Текущий статус");
         } else if ("cancel".equals(action)) {
             if (parts.length != 2) {
                 out.println("Формат команды: cancel <номер>");
-                return false;
+                return;
             }
             try {
                 int number = Integer.parseInt(parts[1]);
                 if (number < 1 || number > tasks.size()) {
                     out.println("Нет задания с таким номером.");
+                    return;
                 } else {
                     TaskState task = tasks.get(number - 1);
                     if (task.handle != null && !isTerminal(task.getStatus())) {
@@ -222,7 +199,6 @@ public final class ConsoleDownloader {
         } else {
             out.println("Неизвестная команда. Введите help.");
         }
-        return false;
     }
 
     void printTaskList(List<TaskState> tasks) {
@@ -234,12 +210,11 @@ public final class ConsoleDownloader {
         out.println(text);
     }
 
-    void printProgress(List<TaskState> tasks, int frame, String heading) {
+    void printProgress(List<TaskState> tasks, String heading) {
         StringBuilder text = new StringBuilder(heading).append(':');
         for (TaskState task : tasks) {
-            text.append(System.lineSeparator()).append(task.progressLine(frame));
+            text.append(System.lineSeparator()).append(task.progressLine());
         }
-        // One write, no carriage returns or cursor control. Only the reader consumes stdin.
         out.println(text);
     }
 
@@ -248,7 +223,7 @@ public final class ConsoleDownloader {
                 || status == DownloadStatus.CANCELLED;
     }
 
-    static String progressText(long downloadedBytes, long totalBytes, DownloadStatus status, int frame) {
+    static String progressText(long downloadedBytes, long totalBytes, DownloadStatus status) {
         String downloaded = formatSize(downloadedBytes);
         if (totalBytes >= 0) {
             double percentage = totalBytes == 0
@@ -266,9 +241,7 @@ public final class ConsoleDownloader {
         if (status == DownloadStatus.FAILED || status == DownloadStatus.CANCELLED) {
             return "Скачано " + downloaded + " (размер неизвестен)";
         }
-        char[] spinner = {'|', '/', '-', '\\'};
-        return String.format(Locale.ROOT, "%c Скачано %s (размер неизвестен)",
-                spinner[Math.floorMod(frame, spinner.length)], downloaded);
+        return "Скачано " + downloaded + " (размер неизвестен)";
     }
 
     private static String formatSize(long bytes) {
@@ -294,7 +267,7 @@ public final class ConsoleDownloader {
                 cancelled++;
             } else {
                 failed++;
-                out.println("Ошибка: " + result.getUrl() + " — " + result.getError());
+                out.println("Ошибка: " + result.getUrl() + " - " + result.getError());
             }
         }
         out.println();
@@ -349,9 +322,9 @@ public final class ConsoleDownloader {
             downloadedBytes = result.getBytesDownloaded();
         }
 
-        synchronized String progressLine(int frame) {
+        synchronized String progressLine() {
             return String.format(Locale.ROOT, "[%d] %s: %s", number, status.getLabel(),
-                    progressText(downloadedBytes, totalBytes, status, frame));
+                    progressText(downloadedBytes, totalBytes, status));
         }
     }
 }

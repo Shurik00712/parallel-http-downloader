@@ -16,7 +16,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -25,35 +24,33 @@ import static org.junit.Assert.assertTrue;
 public class ConsoleDownloaderTest {
     @Test
     public void showsActivityAndDownloadedBytesWhenTotalSizeIsUnknown() {
-        String firstFrame = ConsoleDownloader.progressText(1536, -1, DownloadStatus.DOWNLOADING, 0);
-        String nextFrame = ConsoleDownloader.progressText(2048, -1, DownloadStatus.DOWNLOADING, 1);
+        String firstStatus = ConsoleDownloader.progressText(1536, -1, DownloadStatus.DOWNLOADING);
+        String nextStatus = ConsoleDownloader.progressText(2048, -1, DownloadStatus.DOWNLOADING);
 
-        assertTrue(firstFrame.contains("Скачано 1.5 КБ"));
-        assertTrue(firstFrame.contains("размер неизвестен"));
-        assertTrue(nextFrame.contains("Скачано 2.0 КБ"));
-        assertTrue(firstFrame.charAt(0) != nextFrame.charAt(0));
+        assertEquals("Скачано 1.5 КБ (размер неизвестен)", firstStatus);
+        assertEquals("Скачано 2.0 КБ (размер неизвестен)", nextStatus);
     }
 
     @Test
     public void marksCompletedEmptyFileAsOneHundredPercent() {
         assertEquals("100.0% (0 Б / 0 Б)",
-                ConsoleDownloader.progressText(0, 0, DownloadStatus.COMPLETED, 0));
+                ConsoleDownloader.progressText(0, 0, DownloadStatus.COMPLETED));
     }
 
     @Test
     public void showsCompletedStateForUnknownSize() {
         assertEquals("100% (готово; размер неизвестен, скачано 1.0 КБ)",
-                ConsoleDownloader.progressText(1024, -1, DownloadStatus.COMPLETED, 0));
+                ConsoleDownloader.progressText(1024, -1, DownloadStatus.COMPLETED));
     }
 
     @Test
     public void formatsKnownSizeAndWaitingState() {
         assertEquals("50.0% (1.0 КБ / 2.0 КБ)",
-                ConsoleDownloader.progressText(1024, 2048, DownloadStatus.DOWNLOADING, 0));
+                ConsoleDownloader.progressText(1024, 2048, DownloadStatus.DOWNLOADING));
         assertEquals("Ожидает запуска",
-                ConsoleDownloader.progressText(0, -1, DownloadStatus.QUEUED, 0));
+                ConsoleDownloader.progressText(0, -1, DownloadStatus.QUEUED));
         assertEquals("Скачано 10 Б (размер неизвестен)",
-                ConsoleDownloader.progressText(10, -1, DownloadStatus.CANCELLED, 0));
+                ConsoleDownloader.progressText(10, -1, DownloadStatus.CANCELLED));
     }
 
     @Test
@@ -67,9 +64,9 @@ public class ConsoleDownloaderTest {
         active.updateProgress(1024, 4096);
 
         console.printTaskList(tasks);
-        assertTrue(console.handleCommand("  StAtUs  ", tasks, 0));
+        console.handleCommand("  StAtUs  ", tasks);
         active.updateProgress(2048, 4096);
-        assertTrue(console.handleCommand("STATUS", tasks, 1));
+        console.handleCommand("STATUS", tasks);
 
         String output = bytes.toString("UTF-8");
         assertTrue(output.contains("[1] https://example.test/active"));
@@ -82,7 +79,7 @@ public class ConsoleDownloaderTest {
     }
 
     @Test(timeout = 3000)
-    public void monitorProcessesStatusAndBothCancellationCommandsWithoutWaitingForPeriodicUpdate()
+    public void monitorProcessesStatusAndCancellationCommandsWithoutBackgroundOutput()
             throws Exception {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         ConsoleDownloader console = console("STATUS\nCaNcEl\t2\nCANCEL 1\n", bytes);
@@ -90,17 +87,17 @@ public class ConsoleDownloaderTest {
         ConsoleDownloader.TaskState queued = new ConsoleDownloader.TaskState(2, "queued");
         active.updateStatus(DownloadStatus.DOWNLOADING);
         active.updateProgress(1, 2);
-        AtomicInteger completed = new AtomicInteger();
+        CountDownLatch completed = new CountDownLatch(2);
         queued.handle = () -> {
             assertEquals(DownloadStatus.QUEUED, queued.getStatus());
             assertEquals(DownloadStatus.DOWNLOADING, active.getStatus());
             queued.updateStatus(DownloadStatus.CANCELLED);
-            completed.incrementAndGet();
+            completed.countDown();
         };
         active.handle = () -> {
             assertEquals(DownloadStatus.DOWNLOADING, active.getStatus());
             active.updateStatus(DownloadStatus.CANCELLED);
-            completed.incrementAndGet();
+            completed.countDown();
         };
 
         console.monitorDownloads(Arrays.asList(active, queued), completed);
@@ -113,7 +110,7 @@ public class ConsoleDownloaderTest {
         assertTrue(output.contains("Задание 1 отменено."));
         assertTrue(output.contains("Итоговый статус:"));
         assertFalse(output.contains("Прогресс:"));
-        assertEquals(2, completed.get());
+        assertEquals(0, completed.getCount());
     }
 
     @Test
@@ -133,11 +130,13 @@ public class ConsoleDownloaderTest {
         }
         for (String command : Arrays.asList("HELP", "something", "cancel", "cancel xx",
                 "cancel 0", "cancel 4", "cancel 1", "cancel 2", "cancel 3")) {
-            assertFalse(console.handleCommand(command, tasks, 0));
+            console.handleCommand(command, tasks);
         }
 
         String output = bytes.toString("UTF-8");
-        assertTrue(output.contains("status, cancel <номер>, help"));
+        assertTrue(output.contains("status"));
+        assertTrue(output.contains("cancel <номер>"));
+        assertTrue(output.contains("wait"));
         assertTrue(output.contains("Неизвестная команда"));
         assertTrue(output.contains("Формат команды: cancel <номер>"));
         assertTrue(output.contains("Нет задания с таким номером."));
@@ -149,16 +148,16 @@ public class ConsoleDownloaderTest {
         assertEquals(DownloadStatus.CANCELLED, tasks.get(2).getStatus());
     }
 
-    @Test(timeout = 12000)
-    public void periodicProgressDoesNotLosePartiallyEnteredCommand() throws Exception {
+    @Test(timeout = 5000)
+    public void doesNotPrintOverPartiallyTypedCommandAndWaitsForCompletion() throws Exception {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        CountDownLatch periodic = new CountDownLatch(1);
+        CountDownLatch waiting = new CountDownLatch(1);
         PrintStream output = new PrintStream(bytes, true, "UTF-8") {
             @Override
-            public void println(Object value) {
+            public void println(String value) {
                 super.println(value);
-                if (value.toString().startsWith("Прогресс:")) {
-                    periodic.countDown();
+                if (value.toString().startsWith("Ожидаю завершения")) {
+                    waiting.countDown();
                 }
             }
         };
@@ -168,30 +167,26 @@ public class ConsoleDownloaderTest {
             ConsoleDownloader console = new ConsoleDownloader(new BufferedReader(reader), output);
             ConsoleDownloader.TaskState active = new ConsoleDownloader.TaskState(1, "active");
             active.updateStatus(DownloadStatus.DOWNLOADING);
-            AtomicInteger completed = new AtomicInteger();
-            active.handle = () -> {
-                active.updateStatus(DownloadStatus.CANCELLED);
-                completed.incrementAndGet();
-            };
-
-            long start = System.nanoTime();
+            CountDownLatch completed = new CountDownLatch(1);
             Future<?> monitor = executor.submit(() -> {
                 console.monitorDownloads(Arrays.asList(active), completed);
                 return null;
             });
             writer.write("sta");
             writer.flush();
-            assertTrue("No automatic progress update", periodic.await(8, TimeUnit.SECONDS));
-            assertTrue("Progress printed before five seconds",
-                    System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(5));
+            Thread.sleep(200);
+            assertEquals("> ", bytes.toString("UTF-8"));
 
-            writer.write("tus\ncancel 1\n");
+            writer.write("tus\nwait\n");
             writer.flush();
-            monitor.get(2, TimeUnit.SECONDS);
+            assertTrue("wait command did not block for the downloads", waiting.await(1, TimeUnit.SECONDS));
+            assertFalse(monitor.isDone());
+            completed.countDown();
+            monitor.get(1, TimeUnit.SECONDS);
             String transcript = bytes.toString("UTF-8");
-            assertEquals(1, transcript.split("Прогресс:", -1).length - 1);
             assertTrue(transcript.contains("Текущий статус:"));
-            assertTrue(transcript.contains("Задание 1 отменено."));
+            assertTrue(transcript.contains("Ожидаю завершения загрузок..."));
+            assertTrue(transcript.contains("Итоговый статус:"));
         } finally {
             writer.close();
             executor.shutdownNow();
